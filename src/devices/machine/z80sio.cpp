@@ -335,7 +335,7 @@ inline void z80sio_channel::update_wait_ready()
 			// character is not offered for DMA.  Applications such as RM Nimbus Znet (ZEND) rely
 			// on this character being sent when checking a received frame's length against the DMA
 			// count
-			if (ready && ((m_wr1 & WR1_RX_INT_MODE_MASK) == WR1_RX_INT_FIRST) && (m_rr1 & get_special_rx_mask()))
+			if (ready && (m_wr1 & WR1_WRDY_FUNCTION) && ((m_wr1 & WR1_RX_INT_MODE_MASK) == WR1_RX_INT_FIRST) && (m_rr1 & get_special_rx_mask()))
                 ready = false;
 
 		}
@@ -349,7 +349,7 @@ inline void z80sio_channel::update_wait_ready()
 			// an empty buffer does not request DMA.  Applications such as RM Nimbus Znet (ZEND)
 			// switch W_RDY to transmit whilst its RX DMA is still armed, so they rely on this
 			// functionality
-			if (ready && ((m_wr4 & WR4_STOP_BITS_MASK) == WR4_STOP_BITS_SYNC) && !m_tx_in_pkt)
+			if (ready && (m_wr1 & WR1_WRDY_FUNCTION) && ((m_wr4 & WR4_STOP_BITS_MASK) == WR4_STOP_BITS_SYNC) && !m_tx_in_pkt)
                 ready = false;
 
 		}
@@ -2297,8 +2297,9 @@ void z80sio_channel::update_rx_int()
 	else
 		m_uart->clear_interrupt(m_index, INT_RECEIVE);
 
-	// A special receive condition reaching the head of the FIFO buffer changes W_RDY
-	update_wait_ready();
+	// A special receive condition reaching the head of the FIFO buffer changes W_RDY (ready function only)
+	if (m_wr1 & WR1_WRDY_FUNCTION)
+		update_wait_ready();
 	update_dma_request();
 }
 
