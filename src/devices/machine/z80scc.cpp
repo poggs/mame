@@ -1132,6 +1132,25 @@ void z80scc_channel::device_start()
 	save_item(NAME(m_delayed_tx_brg_change));
 	save_item(NAME(m_tx_clocked));
 	save_item(NAME(m_brg_counter));
+	save_item(NAME(m_sdlc_rx_clk));
+	save_item(NAME(m_sdlc_rx_nrzi));
+	save_item(NAME(m_sdlc_rx_fsm));
+	save_item(NAME(m_sdlc_rx_flag_sr));
+	save_item(NAME(m_sdlc_rx_sr));
+	save_item(NAME(m_sdlc_rx_bit));
+	save_item(NAME(m_sdlc_rx_bit_limit));
+	save_item(NAME(m_sdlc_rx_ones));
+	save_item(NAME(m_sdlc_rx_crc));
+	save_item(NAME(m_rx_locked));
+	save_item(NAME(m_sdlc_tx_clk));
+	save_item(NAME(m_sdlc_tx_kind));
+	save_item(NAME(m_sdlc_tx_sr));
+	save_item(NAME(m_sdlc_tx_bits));
+	save_item(NAME(m_sdlc_tx_ones));
+	save_item(NAME(m_sdlc_tx_crc));
+	save_item(NAME(m_sdlc_tx_in_frame));
+	save_item(NAME(m_sdlc_tx_nrzi));
+	save_item(NAME(m_sdlc_txd));
 }
 
 
@@ -1181,6 +1200,16 @@ void z80scc_channel::device_reset()
 	m_extint_states = m_rr0;
 	m_baudtimer->adjust(attotime::never);
 	m_brg_counter = 0;
+
+	m_sdlc_rx_clk = 1;
+	m_sdlc_rx_nrzi = 1;
+	m_rx_locked = false;
+	sdlc_rx_reset();
+	m_sdlc_tx_clk = 1;
+	m_sdlc_tx_crc = 0xffff;
+	m_sdlc_tx_nrzi = 1;
+	m_sdlc_txd = 1;
+	sdlc_tx_reset();
 }
 
 TIMER_CALLBACK_MEMBER(z80scc_channel::brg_tick)
@@ -1489,7 +1518,11 @@ uint8_t z80scc_channel::do_sccreg_rr1()
 {
 	uint8_t rr1 = m_rr1;
 	if (m_rx_fifo_wp != m_rx_fifo_rp)
-		rr1 = (rr1 & ~RR1_CRC_FRAMING_ERROR) | m_rx_error_fifo[m_rx_fifo_rp];
+	{
+		// the End of Frame bit, CRC error and residue code belong to the character at the FIFO exit
+		uint8_t const head = is_sdlc() ? (RR1_CRC_FRAMING_ERROR | RR1_END_OF_FRAME | RR1_RESIDUE_CODE_MASK) : RR1_CRC_FRAMING_ERROR;
+		rr1 = (rr1 & ~head) | m_rx_error_fifo[m_rx_fifo_rp];
+	}
 	LOGR("%s <- %02x\n", FUNCNAME, rr1);
 	return rr1;
 }
@@ -1845,8 +1878,8 @@ void z80scc_channel::do_sccreg_wr0(uint8_t data)
 		  data with the special condition is held in the Receive FIFO until this command is issued. If either
 		  of these modes is selected and this command is issued before the data has been read from the
 		  Receive FIFO, the data is lost */
-		LOGCMD("WR0_ERROR_RESET - not implemented\n");
-		m_rr1 &= ~(RR1_CRC_FRAMING_ERROR | RR1_RX_OVERRUN_ERROR | RR1_PARITY_ERROR);
+		LOGCMD("WR0_ERROR_RESET\n");
+		m_rr1 &= ~(RR1_CRC_FRAMING_ERROR | RR1_RX_OVERRUN_ERROR | RR1_PARITY_ERROR | RR1_END_OF_FRAME);
 		{
 			int const rx = INT_RECEIVE_PRIO + (m_index == z80scc_device::CHANNEL_A ? 0 : 3);
 			uint8_t const rx_ip = 1 << (INT_RECEIVE_PRIO + ((m_index == z80scc_device::CHANNEL_A) ? 3 : 0));
@@ -1859,11 +1892,24 @@ void z80scc_channel::do_sccreg_wr0(uint8_t data)
 		if ((m_rx_fifo_wp != m_rx_fifo_rp) && rx_holds_special_condition()
 				&& rx_special_condition(m_rx_error_fifo[m_rx_fifo_rp]))
 			m_rx_fifo_rp_step(); // Reset error state in fifo and unlock it. unlock == step to next slot in fifo.
+		m_rx_locked = false;
+		check_dma_request();
 		check_receive_interrupt();
 		m_uart->check_interrupts();
 		break;
 	case WR0_SEND_ABORT: // Flush transmitter and Send 8-13 bits of '1's, used with SDLC
-		LOGCMD("WR0_SEND_ABORT - not implemented\n");
+		LOGCMD("WR0_SEND_ABORT\n");
+		if (is_sdlc())
+		{
+			m_tx_fifo_rp = m_tx_fifo_wp;
+			m_rr0 |= RR0_TX_BUFFER_EMPTY;
+			m_sdlc_tx_kind = SDLC_TX_ABORT;
+			m_sdlc_tx_sr = 0xff;
+			m_sdlc_tx_bits = 8;
+			m_sdlc_tx_ones = 0;
+			m_sdlc_tx_in_frame = false;
+			check_dma_request();
+		}
 		break;
 	case WR0_NULL: // Do nothing
 		LOGCMD("WR0_NULL\n");
@@ -1897,13 +1943,18 @@ void z80scc_channel::do_sccreg_wr0(uint8_t data)
 		LOGCMD(" CRC_RESET_NULL\n");
 		break;
 	case WR0_CRC_RESET_RX: /* In Synchronous mode: all Os (zeros) (CCITT-O CRC-16) */
-		LOGCMD(" CRC_RESET_RX - not implemented\n");
+		// SDLC: the receive CRC checker is preset at the start of every frame
+		LOGCMD(" CRC_RESET_RX\n");
+		m_sdlc_rx_crc = sdlc_crc_preset();
 		break;
 	case WR0_CRC_RESET_TX: /* In HDLC mode: all 1s (ones) (CCITT-1) */
-		LOGCMD(" CRC_RESET_TX - not implemented\n");
+		LOGCMD(" CRC_RESET_TX\n");
+		m_sdlc_tx_crc = sdlc_crc_preset();
 		break;
 	case WR0_CRC_RESET_TX_UNDERRUN: /* Resets Tx underrun/EOM bit (D6 of the RRO register) */
-		LOGCMD(" CRC_RESET_TX_UNDERRUN - not implemented\n");
+		// with the latch reset, the CRC is sent when the transmitter next underruns (synchronous modes)
+		LOGCMD(" CRC_RESET_TX_UNDERRUN\n");
+		m_rr0 &= ~RR0_TX_UNDERRUN;
 		break;
 	}
 
@@ -2011,6 +2062,7 @@ void z80scc_channel::do_sccreg_wr3(uint8_t data)
 	if ((m_wr3 & WR3_ENTER_HUNT_MODE) || ((m_wr3 & WR3_RX_ENABLE) == 0))
 	{
 		m_rr0 |= RR0_SYNC_HUNT; // Set the sync/hunt bit
+		sdlc_rx_reset();
 	}
 	update_serial();
 	receive_register_reset();
@@ -2059,6 +2111,13 @@ void z80scc_channel::do_sccreg_wr5(uint8_t data)
 			update_serial();
 			safe_transmit_register_reset();
 		}
+		if ((changed & WR5_TX_ENABLE) && !(data & WR5_TX_ENABLE) && is_sdlc())
+		{
+			// a disabled transmitter sends marks; the next frame starts with a flag
+			sdlc_tx_reset();
+			if (!m_sdlc_txd)
+				out_txd_cb(m_sdlc_txd = 1);
+		}
 		if (changed & WR5_SEND_BREAK)
 		{
 			out_txd_cb((data & WR5_SEND_BREAK) ? 0 : 1);
@@ -2075,6 +2134,7 @@ void z80scc_channel::do_sccreg_wr5(uint8_t data)
 void z80scc_channel::do_sccreg_wr6(uint8_t data)
 {
 	LOG("%s(%02x): Transmit sync\n", FUNCNAME, data);
+	m_wr6 = data;
 	m_sync_pattern = (m_sync_pattern & 0xff00) | data;
 }
 
@@ -2084,7 +2144,10 @@ void z80scc_channel::do_sccreg_wr7(uint8_t data)
 	if ((m_uart->m_variant & (z80scc_device::SET_ESCC | z80scc_device::TYPE_SCC85C30)) && BIT(m_wr15, 0))
 		m_wr7p = data;
 	else
+	{
+		m_wr7 = data;
 		m_sync_pattern = (data << 8) | (m_sync_pattern & 0xff);
+	}
 }
 
 /* WR8 is the transmit buffer register */
@@ -2478,7 +2541,8 @@ uint8_t z80scc_channel::data_read()
 
 		// load error status from the FIFO
 		uint8_t const status = m_rx_error_fifo[m_rx_fifo_rp];
-		m_rr1 = (m_rr1 & ~RR1_CRC_FRAMING_ERROR) | status;
+		uint8_t const head = is_sdlc() ? (RR1_CRC_FRAMING_ERROR | RR1_END_OF_FRAME | RR1_RESIDUE_CODE_MASK) : RR1_CRC_FRAMING_ERROR;
+		m_rr1 = (m_rr1 & ~head) | status;
 
 		if (rx_special_condition(status))
 			logerror("Rx Error %02x\n", status & (RR1_CRC_FRAMING_ERROR | RR1_RX_OVERRUN_ERROR | RR1_PARITY_ERROR));
@@ -2486,6 +2550,7 @@ uint8_t z80scc_channel::data_read()
 		// trigger interrupt and lock the fifo if an error is present, in the modes that do
 		if (rx_special_condition(status) && rx_holds_special_condition())
 		{
+			m_rx_locked = true;
 			m_uart->trigger_interrupt(m_index, INT_SPECIAL);
 		}
 		else
@@ -2516,6 +2581,9 @@ void z80scc_channel::m_rx_fifo_rp_step()
 				m_rx_fifo_rp = 0;
 		}
 
+		// a new character is at the FIFO exit
+		m_rx_locked = false;
+
 		// check if RX FIFO is empty
 		if (m_rx_fifo_rp == m_rx_fifo_wp)
 		{
@@ -2530,8 +2598,10 @@ void z80scc_channel::m_rx_fifo_rp_step()
 
 bool z80scc_channel::rx_special_condition(uint8_t status) const
 {
+	// in SDLC mode the End of Frame is also a special receive condition
 	uint8_t const special = RR1_CRC_FRAMING_ERROR | RR1_RX_OVERRUN_ERROR
-			| ((m_wr1 & WR1_PARITY_IS_SPEC_COND) ? RR1_PARITY_ERROR : 0);
+			| ((m_wr1 & WR1_PARITY_IS_SPEC_COND) ? RR1_PARITY_ERROR : 0)
+			| (is_sdlc() ? RR1_END_OF_FRAME : 0);
 	return (status & special) != 0;
 }
 
@@ -2622,7 +2692,12 @@ void z80scc_channel::data_write(uint8_t data)
 	m_tx_int_disarm = 0;
 
 	/* Transmitter enabled?  */
-	if (transmit_allowed())
+	if (is_sdlc())
+	{
+		// the SDLC transmitter takes the character when it finishes the current flag or character
+		LOGTX("- SDLC transmitter will take the character\n");
+	}
+	else if (transmit_allowed())
 	{
 		LOGTX("- TX is enabled\n");
 		if (is_transmit_register_empty()) // Is the shift register loaded?
@@ -2724,7 +2799,7 @@ bool z80scc_channel::transmit_allowed() const
 // start sending queued data once the transmitter is enabled and idle
 void z80scc_channel::resume_transmit()
 {
-	if (transmit_allowed() && !(m_wr5 & WR5_SEND_BREAK) && is_transmit_register_empty() &&
+	if (!is_sdlc() && transmit_allowed() && !(m_wr5 & WR5_SEND_BREAK) && is_transmit_register_empty() &&
 			(!(m_rr0 & RR0_TX_BUFFER_EMPTY) || m_tx_fifo_rp != m_tx_fifo_wp))
 		tra_complete();
 }
@@ -2877,6 +2952,12 @@ void z80scc_channel::trxc_w(int state)
 
 void z80scc_channel::rx_clock_edge(int state)
 {
+	if (is_sdlc())
+	{
+		sdlc_rx_clock(state);
+		return;
+	}
+
 	int clocks = get_clock_mode();
 	if (clocks == 1)
 		rx_clock_w(state);
@@ -2894,6 +2975,12 @@ void z80scc_channel::rx_clock_edge(int state)
 
 void z80scc_channel::tx_clock_edge(int state)
 {
+	if (is_sdlc())
+	{
+		sdlc_tx_clock(state);
+		return;
+	}
+
 	int clocks = get_clock_mode();
 	if (clocks == 1)
 		tx_clock_w(state);
@@ -3154,6 +3241,13 @@ void z80scc_channel::write_rx(int state, bool loopback)
 	if ((m_wr14 & (WR14_AUTO_ECHO | WR14_LOCAL_LOOPBACK)) == WR14_LOCAL_LOOPBACK && !loopback)
 		return;
 
+	// in SDLC mode the receiver samples RxD on its own clock edges
+	if (is_sdlc())
+	{
+		m_rxd = state;
+		return;
+	}
+
 	// the receiver runs straight off the /RTxC pin (a configured crystal/oscillator or external edges) or the /TRxC pin
 	const bool rtxc_driven_rxc = (m_wr11 & WR11_RCVCLK_SRC_MASK) == WR11_RCVCLK_SRC_RTXC;
 	const bool trxc_driven_rxc = (m_wr11 & WR11_RCVCLK_SRC_MASK) == WR11_RCVCLK_SRC_TRXC;
@@ -3219,7 +3313,14 @@ void z80scc_channel::check_dma_request()
 		if (m_wr1 & WR1_WREQ_ON_RX_TX)
 		{
 			// assert /W//REQ if receive buffer has a character avaliable
-			m_uart->m_out_wreq_cb[m_index]((m_rr0 & RR0_RX_CHAR_AVAILABLE) ? 0 : 1);
+			bool ready = (m_rr0 & RR0_RX_CHAR_AVAILABLE) != 0;
+
+			// once a character with a special condition has been read in the modes that lock the
+			// FIFO, the same character stays at the exit until Error Reset: don't offer it again
+			if (ready && m_rx_locked)
+				ready = false;
+
+			m_uart->m_out_wreq_cb[m_index](ready ? 0 : 1);
 		}
 		else
 		{
@@ -3251,5 +3352,403 @@ void z80scc_channel::check_receive_interrupt()
 			}
 			break;
 		}
+	}
+}
+
+
+/***************************************************************************
+    SDLC mode
+
+    The SCC is in SDLC mode when WR4 selects synchronous operation with
+    the SDLC sync mode.  The receiver and transmitter then run off their
+    clock edges (x1 clock mode) instead of the asynchronous shift
+    registers: the transmitter shifts TxD on falling edges of its clock
+    and the receiver samples RxD on rising edges.
+
+    Implemented:
+    - flags, zero insertion and deletion, abort detection
+    - address search (WR3 D2) on WR6 or the broadcast address FF
+    - CRC-CCITT generation and checking, preset per WR10 D7; the frame
+      check bytes are passed to the receive FIFO with the data, and the
+      last one carries End of Frame and the residue code in RR1
+    - NRZI encoding and decoding (WR10 D6-D5 = 01)
+    - Tx Underrun/EOM latch: when it has been reset (WR0 command 11)
+      the CRC is sent when the transmitter underruns, then a flag
+    - flag or mark idle (WR10 D3), abort on underrun (WR10 D2), Send
+      Abort command
+    - Sync/Hunt, Break/Abort and Tx Underrun/EOM External/Status interrupts
+    - End of Frame as a special receive condition; in the receive interrupt
+      modes that lock the FIFO, the character with the condition is read
+      (by the CPU or DMA) as usual, then stays at the FIFO exit, holding
+      off further DMA requests, until Error Reset
+
+    Not implemented: x16/x32/x64 clock modes and the DPLL, FM encoding,
+    the SDLC frame status FIFO (ESCC/85C30), loop mode, 5-7 bit residues
+    on transmit.
+***************************************************************************/
+
+bool z80scc_channel::is_sdlc() const
+{
+	return (m_wr4 & (WR4_STOP_BITS_MASK | WR4_SYNC_MODE_MASK)) == WR4_SYNC_MODE_SDLC;
+}
+
+bool z80scc_channel::is_nrzi() const
+{
+	return (m_wr10 & WR10_ENCODING_MASK) == WR10_NRZI_ENCODING;
+}
+
+uint16_t z80scc_channel::sdlc_crc_preset() const
+{
+	return (m_wr10 & WR10_CRC_PRESET) ? 0xffff : 0x0000;
+}
+
+// CRC-CCITT as used for the SDLC frame check sequence, shifted least significant bit first
+static inline uint16_t sdlc_crc_bit(uint16_t crc, int bit)
+{
+	bool const feedback = (crc ^ bit) & 1;
+	crc >>= 1;
+	return feedback ? (crc ^ 0x8408) : crc;
+}
+
+// what the receive CRC holds after a frame and its check bytes have been run through it
+static constexpr uint16_t SDLC_CRC_GOOD = 0xf0b8;
+
+void z80scc_channel::sdlc_ext_int(uint8_t wr15_bit)
+{
+	if (m_extint_latch == 0 && (m_wr1 & WR1_EXT_INT_ENABLE) && (m_wr15 & wr15_bit))
+	{
+		m_extint_latch = 1;
+		m_extint_states = m_rr0;
+		m_uart->trigger_interrupt(m_index, INT_EXTERNAL);
+	}
+}
+
+
+//-------------------------------------------------
+//  receiver
+//-------------------------------------------------
+
+void z80scc_channel::sdlc_rx_reset()
+{
+	m_sdlc_rx_fsm = SDLC_RX_HUNT;
+	m_sdlc_rx_flag_sr = 0;
+	m_sdlc_rx_sr = 0;
+	m_sdlc_rx_bit = 0;
+	m_sdlc_rx_bit_limit = 7;
+	m_sdlc_rx_ones = 0;
+	m_sdlc_rx_crc = sdlc_crc_preset();
+}
+
+void z80scc_channel::sdlc_rx_clock(int state)
+{
+	if (get_clock_mode() != 1)
+		LOGRCV("SDLC with a x%d clock is not supported, treating it as x1\n", get_clock_mode());
+
+	// sample RxD on the rising edge
+	if (state && !m_sdlc_rx_clk)
+	{
+		int bit = m_rxd;
+		if (is_nrzi())
+		{
+			// NRZI: no transition is a one, a transition is a zero
+			bit = (m_rxd == m_sdlc_rx_nrzi) ? 1 : 0;
+			m_sdlc_rx_nrzi = m_rxd;
+		}
+		if (receive_allowed())
+			sdlc_rx_bit(bit);
+	}
+	m_sdlc_rx_clk = state;
+}
+
+void z80scc_channel::sdlc_rx_bit(int bit)
+{
+	// flag detection looks at the last eight bits on the line
+	bool const flag_matched = m_sdlc_rx_flag_sr == m_wr7;
+
+	// the data shift register is fed from the bit leaving the flag detector
+	int const out = m_sdlc_rx_flag_sr & 1;
+	m_sdlc_rx_flag_sr = (m_sdlc_rx_flag_sr >> 1) | (bit ? 0x80 : 0x00);
+
+	// zero deletion and abort detection
+	bool zero_deleted = false;
+	if (out)
+	{
+		m_sdlc_rx_sr = (m_sdlc_rx_sr >> 1) | (1U << 10);
+		if (m_sdlc_rx_ones < 7 && ++m_sdlc_rx_ones == 7)
+		{
+			// seven or more ones: abort
+			LOGRCV("SDLC abort detected\n");
+			if (!(m_rr0 & RR0_BREAK_ABORT))
+			{
+				m_rr0 |= RR0_BREAK_ABORT;
+				sdlc_ext_int(WR15_BREAK_ABORT);
+			}
+			m_sdlc_rx_fsm = SDLC_RX_HUNT;
+		}
+	}
+	else if (m_sdlc_rx_ones == 5)
+	{
+		// a zero after five ones was inserted by the transmitter
+		m_sdlc_rx_ones = 0;
+		zero_deleted = true;
+	}
+	else
+	{
+		m_sdlc_rx_sr >>= 1;
+		m_sdlc_rx_ones = 0;
+		if (m_rr0 & RR0_BREAK_ABORT)
+		{
+			m_rr0 &= ~RR0_BREAK_ABORT;
+			sdlc_ext_int(WR15_BREAK_ABORT);
+		}
+	}
+
+	switch (m_sdlc_rx_fsm)
+	{
+	case SDLC_RX_HUNT:
+	case SDLC_RX_EVICT:
+		if (flag_matched)
+		{
+			m_sdlc_rx_fsm = SDLC_RX_EVICT;
+			m_sdlc_rx_bit = 0;
+			m_sdlc_rx_bit_limit = 7;
+			if (m_rr0 & RR0_SYNC_HUNT)
+			{
+				LOGRCV("SDLC flag found, leaving hunt mode\n");
+				m_rr0 &= ~RR0_SYNC_HUNT;
+				sdlc_ext_int(WR15_SYNC);
+			}
+		}
+		else if (m_sdlc_rx_fsm == SDLC_RX_EVICT && ++m_sdlc_rx_bit == m_sdlc_rx_bit_limit)
+		{
+			// the flag has left the data shift register: a frame may start
+			m_sdlc_rx_fsm = SDLC_RX_1ST_CHAR;
+			m_sdlc_rx_crc = sdlc_crc_preset();
+			m_sdlc_rx_bit = 0;
+			m_sdlc_rx_bit_limit = 11;
+		}
+		break;
+
+	case SDLC_RX_1ST_CHAR:
+	case SDLC_RX_IN_FRAME:
+		if (zero_deleted)
+			break;
+		if (++m_sdlc_rx_bit == m_sdlc_rx_bit_limit)
+			m_sdlc_rx_bit = 0;
+		if (flag_matched)
+		{
+			// closing flag
+			if (m_sdlc_rx_fsm == SDLC_RX_IN_FRAME)
+			{
+				uint8_t status = RR1_END_OF_FRAME;
+				if ((m_wr3 & WR3_RX_CRC_ENABLE) && m_sdlc_rx_crc != SDLC_CRC_GOOD)
+					status |= RR1_CRC_FRAMING_ERROR;
+				// the residue code is the bit-reversed count of bits since the last character
+				if (BIT(m_sdlc_rx_bit, 0))
+					status |= 0x08;
+				if (BIT(m_sdlc_rx_bit, 1))
+					status |= 0x04;
+				if (BIT(m_sdlc_rx_bit, 2))
+					status |= 0x02;
+				LOGRCV("SDLC end of frame, CRC %04x, residue %d\n", m_sdlc_rx_crc, m_sdlc_rx_bit);
+				sdlc_queue_received(m_sdlc_rx_sr & 0xff, status);
+			}
+			// else: too short to be a frame, ignore it
+			m_sdlc_rx_fsm = SDLC_RX_EVICT;
+			m_sdlc_rx_bit = 0;
+			m_sdlc_rx_bit_limit = 7;
+		}
+		else
+		{
+			m_sdlc_rx_crc = sdlc_crc_bit(m_sdlc_rx_crc, out);
+
+			if (m_sdlc_rx_bit == 0)
+			{
+				uint8_t data = m_sdlc_rx_sr & 0xff;
+				if (m_sdlc_rx_fsm == SDLC_RX_1ST_CHAR && (m_wr3 & WR3_ADDRESS_SEARCH_MODE) && data != 0xff && data != m_wr6)
+				{
+					// not for this station
+					LOGRCV("SDLC address %02x does not match %02x\n", data, m_wr6);
+					m_sdlc_rx_fsm = SDLC_RX_HUNT;
+				}
+				else
+				{
+					m_sdlc_rx_bit_limit = get_rx_word_length();
+					if (m_sdlc_rx_bit_limit != 8)
+						data |= ~((1U << m_sdlc_rx_bit_limit) - 1);
+					sdlc_queue_received(data, 0);
+					m_sdlc_rx_fsm = SDLC_RX_IN_FRAME;
+				}
+			}
+		}
+		break;
+	}
+}
+
+void z80scc_channel::sdlc_queue_received(uint8_t data, uint8_t status)
+{
+	// the first character of a frame clears End of Frame
+	if (m_sdlc_rx_fsm == SDLC_RX_1ST_CHAR)
+		m_rr1 &= ~RR1_END_OF_FRAME;
+
+	LOGRCV("SDLC received %02x, status %02x\n", data, status);
+	receive_data(data, status);
+}
+
+
+//-------------------------------------------------
+//  transmitter
+//-------------------------------------------------
+
+void z80scc_channel::sdlc_tx_reset()
+{
+	m_sdlc_tx_kind = SDLC_TX_IDLE;
+	m_sdlc_tx_sr = 0;
+	m_sdlc_tx_bits = 0;
+	m_sdlc_tx_ones = 0;
+	m_sdlc_tx_in_frame = false;
+}
+
+bool z80scc_channel::sdlc_tx_data_available() const
+{
+	return !(m_rr0 & RR0_TX_BUFFER_EMPTY) || (m_tx_fifo_rp != m_tx_fifo_wp);
+}
+
+void z80scc_channel::sdlc_tx_clock(int state)
+{
+	// shift TxD on the falling edge
+	if (!state && m_sdlc_tx_clk)
+	{
+		int const txd = sdlc_tx_next_bit();
+		if (txd != m_sdlc_txd)
+			out_txd_cb(m_sdlc_txd = txd);
+		if ((m_wr14 & (WR14_AUTO_ECHO | WR14_LOCAL_LOOPBACK)) == WR14_LOCAL_LOOPBACK)
+			write_rx(txd, true);
+	}
+	m_sdlc_tx_clk = state;
+}
+
+int z80scc_channel::sdlc_tx_next_bit()
+{
+	int bit;
+	bool const stuffed = (m_sdlc_tx_kind == SDLC_TX_DATA) || (m_sdlc_tx_kind == SDLC_TX_CRC);
+	if (stuffed && m_sdlc_tx_ones == 5)
+	{
+		// zero insertion after five ones in data or CRC
+		bit = 0;
+		m_sdlc_tx_ones = 0;
+	}
+	else
+	{
+		if (!m_sdlc_tx_bits)
+			sdlc_tx_load();
+
+		bit = m_sdlc_tx_sr & 1;
+		m_sdlc_tx_sr >>= 1;
+		m_sdlc_tx_bits--;
+
+		if (m_sdlc_tx_kind == SDLC_TX_DATA)
+			m_sdlc_tx_crc = sdlc_crc_bit(m_sdlc_tx_crc, bit);
+		if ((m_sdlc_tx_kind == SDLC_TX_DATA) || (m_sdlc_tx_kind == SDLC_TX_CRC))
+			m_sdlc_tx_ones = bit ? (m_sdlc_tx_ones + 1) : 0;
+		else
+			m_sdlc_tx_ones = 0;
+	}
+
+	if (m_wr5 & WR5_SEND_BREAK)
+		return 0;
+
+	if (is_nrzi())
+	{
+		// NRZI: a zero is sent as a transition
+		if (!bit)
+			m_sdlc_tx_nrzi ^= 1;
+		return m_sdlc_tx_nrzi;
+	}
+	return bit;
+}
+
+void z80scc_channel::sdlc_tx_load()
+{
+	if (sdlc_tx_data_available() && transmit_allowed())
+	{
+		if (!m_sdlc_tx_in_frame && (m_sdlc_tx_kind != SDLC_TX_FLAG))
+		{
+			// a frame starts with a flag
+			m_sdlc_tx_kind = SDLC_TX_FLAG;
+			m_sdlc_tx_sr = m_wr7;
+			m_sdlc_tx_bits = 8;
+			return;
+		}
+
+		uint8_t const data = m_tx_data_fifo[m_tx_fifo_rp];
+		m_tx_fifo_rp_step();
+		m_rr0 |= RR0_TX_BUFFER_EMPTY;
+		m_rr1 &= ~RR1_ALL_SENT;
+		LOGTX("SDLC transmit %02x\n", data);
+
+		m_sdlc_tx_kind = SDLC_TX_DATA;
+		m_sdlc_tx_sr = data;
+		m_sdlc_tx_bits = get_tx_word_length();
+		m_sdlc_tx_in_frame = true;
+
+		check_dma_request();
+		if ((m_wr1 & WR1_TX_INT_ENABLE) && !m_tx_int_disarm)
+			m_uart->trigger_interrupt(m_index, INT_TRANSMIT);
+		m_tx_int_disarm = 0;
+		return;
+	}
+
+	if (m_sdlc_tx_in_frame)
+	{
+		// the transmitter has underrun at the end of a frame
+		m_sdlc_tx_in_frame = false;
+		if (!(m_rr0 & RR0_TX_UNDERRUN) && (m_wr5 & WR5_TX_CRC_ENABLE) && !(m_wr10 & WR10_ABORT_FLAG_UNDERRUN))
+		{
+			// send the CRC, then a flag
+			uint16_t const fcs = ~m_sdlc_tx_crc;
+			LOGTX("SDLC transmit FCS %04x\n", fcs);
+			m_sdlc_tx_kind = SDLC_TX_CRC;
+			m_sdlc_tx_sr = fcs;
+			m_sdlc_tx_bits = 16;
+			m_rr0 |= RR0_TX_UNDERRUN;
+			sdlc_ext_int(WR15_TX_EOM);
+			return;
+		}
+		if (m_wr10 & WR10_ABORT_FLAG_UNDERRUN)
+		{
+			LOGTX("SDLC transmit underrun, sending abort\n");
+			m_sdlc_tx_kind = SDLC_TX_ABORT;
+			m_sdlc_tx_sr = 0xff;
+			m_sdlc_tx_bits = 8;
+			if (!(m_rr0 & RR0_TX_UNDERRUN))
+			{
+				m_rr0 |= RR0_TX_UNDERRUN;
+				sdlc_ext_int(WR15_TX_EOM);
+			}
+			return;
+		}
+		// latch already set: close the frame with a flag and no CRC
+		LOGTX("SDLC transmit underrun with the EOM latch set, no CRC sent\n");
+	}
+
+	// idle between frames
+	if (!sdlc_tx_data_available() && !(m_rr1 & RR1_ALL_SENT))
+	{
+		m_rr1 |= RR1_ALL_SENT;
+		if (!m_rts)
+			set_rts(1);
+	}
+	if (m_wr10 & WR10_MARK_FLAG_IDLE)
+	{
+		m_sdlc_tx_kind = SDLC_TX_IDLE;
+		m_sdlc_tx_sr = 1;
+		m_sdlc_tx_bits = 1;
+	}
+	else
+	{
+		m_sdlc_tx_kind = SDLC_TX_FLAG;
+		m_sdlc_tx_sr = m_wr7;
+		m_sdlc_tx_bits = 8;
 	}
 }

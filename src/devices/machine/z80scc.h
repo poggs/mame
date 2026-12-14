@@ -311,6 +311,58 @@ protected:
 	int m_ph;       // Point high command to access regs 08-0f
 	uint8_t m_zc;
 
+	// SDLC mode
+	enum
+	{
+		SDLC_RX_HUNT = 0,   // looking for a flag
+		SDLC_RX_EVICT,      // flag seen, letting it leave the shift register
+		SDLC_RX_1ST_CHAR,   // receiving the address byte
+		SDLC_RX_IN_FRAME    // receiving the rest of the frame
+	};
+	enum
+	{
+		SDLC_TX_IDLE = 0,   // flags or marks between frames
+		SDLC_TX_FLAG,       // opening flag
+		SDLC_TX_DATA,       // a data byte
+		SDLC_TX_CRC,        // the frame check sequence
+		SDLC_TX_ABORT       // abort sequence
+	};
+
+	bool is_sdlc() const;
+	bool is_nrzi() const;
+	uint16_t sdlc_crc_preset() const;
+	void sdlc_ext_int(uint8_t wr15_bit);
+	void sdlc_rx_reset();
+	void sdlc_rx_clock(int state);
+	void sdlc_rx_bit(int bit);
+	void sdlc_queue_received(uint8_t data, uint8_t status);
+	void sdlc_tx_reset();
+	void sdlc_tx_clock(int state);
+	int sdlc_tx_next_bit();
+	void sdlc_tx_load();
+	bool sdlc_tx_data_available() const;
+
+	int m_sdlc_rx_clk;          // last receive clock level
+	int m_sdlc_rx_nrzi;         // last RxD level, for NRZI decoding
+	int m_sdlc_rx_fsm;
+	uint8_t m_sdlc_rx_flag_sr;  // the last eight bits received, for flag detection
+	uint16_t m_sdlc_rx_sr;      // data shift register (11 bits, lagging the flag detector)
+	int m_sdlc_rx_bit;
+	int m_sdlc_rx_bit_limit;
+	int m_sdlc_rx_ones;         // consecutive ones, for zero deletion and abort detection
+	uint16_t m_sdlc_rx_crc;
+	bool m_rx_locked;           // receive FIFO locked by a special condition that has been read
+
+	int m_sdlc_tx_clk;          // last transmit clock level
+	int m_sdlc_tx_kind;
+	uint32_t m_sdlc_tx_sr;      // bits still to send, least significant first
+	int m_sdlc_tx_bits;
+	int m_sdlc_tx_ones;         // consecutive ones sent, for zero insertion
+	uint16_t m_sdlc_tx_crc;
+	bool m_sdlc_tx_in_frame;    // data has been sent since the opening flag
+	int m_sdlc_tx_nrzi;         // NRZI line level
+	int m_sdlc_txd;             // TxD pin level
+
 private:
 	// helpers
 	void out_txd_cb(int state);
