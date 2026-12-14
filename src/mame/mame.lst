@@ -40583,6 +40583,10 @@ rm480za
 @source:rm/rmnimbus.cpp
 nimbus
 
+@source:rm/rmnimbusax.cpp
+nimbusax2
+nimbusvx2
+
 @source:robotron/a5105.cpp
 a5105
 
