@@ -73,6 +73,7 @@ chdman createhd -o ST125N.chd -chs 41921,1,1 -ss 512
 #define LOG_PC8031_PORT     (1U << 6)
 #define LOG_IOU             (1U << 7)
 #define LOG_RAM             (1U << 8)
+#define LOG_ZNET_DRQ        (1U << 9)
 
 #define VERBOSE (0)
 #include "logmacro.h"
@@ -413,6 +414,53 @@ void rmnimbus_state::sio_interrupt(int state)
 	LOGMASKED(LOG_SIO, "SIO Interrupt state=%02X\n",state);
 
 	external_int(0, state);
+}
+
+/*
+
+  SIO channel B: serial port or Znet
+
+  ZEND, the BIOS' Znet driver, moves frames using DMA channel 0 when
+  requested by the SIO''s channel B W_RDY output (active low).
+
+  When the transceiver is connected to an external software hut, it will
+  supply SIO channel B's clock, RXD, CTS and DCD inputs.  Otherwise, they
+  are sourced from timer 1 and the serial port as before.
+
+*/
+
+void rmnimbus_state::sio_wrdyb_w(int state)
+{
+	LOGMASKED(LOG_ZNET_DRQ, "%s SIO W/RDY B %d, DRQ0 %d\n", machine().time().as_string(9), state, state ? 0 : 1);
+	m_maincpu->drq0_w(state ? 0 : 1);
+}
+
+void rmnimbus_state::tmrout1_w(int state)
+{
+	if (!m_znet->is_active())
+		m_z80sio->rxtxcb_w(state);
+}
+
+void rmnimbus_state::znet_clock_w(int state)
+{
+	if (m_znet->is_active())
+		m_z80sio->rxtxcb_w(state);
+}
+
+void rmnimbus_state::rs232b_rxd_w(int state) { m_rs232b_rxd = state; update_sio_chanb_inputs(); }
+void rmnimbus_state::rs232b_cts_w(int state) { m_rs232b_cts = state; update_sio_chanb_inputs(); }
+void rmnimbus_state::rs232b_dcd_w(int state) { m_rs232b_dcd = state; update_sio_chanb_inputs(); }
+void rmnimbus_state::znet_rxd_w(int state)   { m_znet_rxd = state;   update_sio_chanb_inputs(); }
+void rmnimbus_state::znet_cts_w(int state)   { m_znet_cts = state;   update_sio_chanb_inputs(); }
+void rmnimbus_state::znet_dcd_w(int state)   { m_znet_dcd = state;   update_sio_chanb_inputs(); }
+void rmnimbus_state::znet_active_w(int state) { update_sio_chanb_inputs(); }
+
+void rmnimbus_state::update_sio_chanb_inputs()
+{
+	const bool znet = m_znet->is_active();
+	m_z80sio->rxb_w(znet ? m_znet_rxd : m_rs232b_rxd);
+	m_z80sio->ctsb_w(znet ? m_znet_cts : m_rs232b_cts);
+	m_z80sio->dcdb_w(znet ? m_znet_dcd : m_rs232b_dcd);
 }
 
 /* Floppy disk */

@@ -15,6 +15,7 @@
 #include "cpu/i86/i186.h"
 #include "cpu/mcs51/i8051.h"
 #include "machine/z80sio.h"
+#include "rmnimbus_znet.h"
 #include "machine/wd_fdc.h"
 #include "machine/nscsi_cb.h"
 #include "machine/6522via.h"
@@ -29,6 +30,7 @@
 #define MAINCPU_TAG "maincpu"
 #define IOCPU_TAG   "iocpu"
 #define Z80SIO_TAG  "z80sio"
+#define ZNET_TAG    "znet"
 #define FDC_TAG     "wd2793"
 #define SCSIBUS_TAG "scsibus"
 #define ER59256_TAG "er59256"
@@ -73,6 +75,7 @@ public:
 		m_palette(*this, "palette"),
 		m_fdc(*this, FDC_TAG),
 		m_z80sio(*this, Z80SIO_TAG),
+		m_znet(*this, ZNET_TAG),
 		m_screen(*this, "screen"),
 		m_io_config(*this, "config"),
 		m_io_joysticks(*this, JOYSTICK_TAG_BASE "%u", 0),
@@ -98,6 +101,15 @@ private:
 	required_device<palette_device> m_palette;
 	required_device<wd2793_device> m_fdc;
 	required_device<z80sio_device> m_z80sio;
+	required_device<rmnimbus_znet_device> m_znet;
+
+	/* SIO channel's B is shared by the serial port and the Znet transceiver */
+	int m_rs232b_rxd = 1;
+	int m_rs232b_cts = 1;
+	int m_rs232b_dcd = 1;
+	int m_znet_rxd = 1;
+	int m_znet_cts = 1;
+	int m_znet_dcd = 1;
 	required_device<screen_device> m_screen;
 	required_ioport m_io_config;
 	required_ioport_array<2> m_io_joysticks;
@@ -158,6 +170,17 @@ private:
 	virtual void video_reset() override ATTR_COLD;
 	uint32_t screen_update_nimbus(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
 	void sio_interrupt(int state);
+	void sio_wrdyb_w(int state);
+	void tmrout1_w(int state);
+	void rs232b_rxd_w(int state);
+	void rs232b_cts_w(int state);
+	void rs232b_dcd_w(int state);
+	void znet_clock_w(int state);
+	void znet_rxd_w(int state);
+	void znet_cts_w(int state);
+	void znet_dcd_w(int state);
+	void znet_active_w(int state);
+	void update_sio_chanb_inputs();
 	void nimbus_fdc_intrq_w(int state);
 	void nimbus_fdc_drq_w(int state);
 	int nimbus_fdc_enmf_r();

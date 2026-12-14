@@ -125,7 +125,7 @@ void rmnimbus_state::nimbus(machine_config &config)
 	m_maincpu->set_addrmap(AS_IO, &rmnimbus_state::nimbus_io);
 	m_maincpu->read_slave_ack_callback().set(FUNC(rmnimbus_state::cascade_callback));
 	m_maincpu->tmrout0_handler().set(m_z80sio, FUNC(z80sio_device::rxca_w));
-	m_maincpu->tmrout1_handler().set(m_z80sio, FUNC(z80sio_device::rxtxcb_w));
+	m_maincpu->tmrout1_handler().set(FUNC(rmnimbus_state::tmrout1_w));
 
 	I8031(config, m_iocpu, 11059200);
 	m_iocpu->set_addrmap(AS_PROGRAM, &rmnimbus_state::nimbus_iocpu_mem);
@@ -175,18 +175,29 @@ void rmnimbus_state::nimbus(machine_config &config)
 	/* Peripheral chips */
 	Z80SIO(config, m_z80sio, 4000000); // Z0844006PSC (SIO/0)
 	m_z80sio->out_txdb_callback().set("rs232b", FUNC(rs232_port_device::write_txd));
+	m_z80sio->out_txdb_callback().append(m_znet, FUNC(rmnimbus_znet_device::txd_w));
 	m_z80sio->out_dtrb_callback().set("rs232b", FUNC(rs232_port_device::write_dtr));
 	m_z80sio->out_rtsb_callback().set("rs232b", FUNC(rs232_port_device::write_rts));
+	m_z80sio->out_rtsb_callback().append(m_znet, FUNC(rmnimbus_znet_device::rts_w));
+	m_z80sio->out_wrdyb_callback().set(FUNC(rmnimbus_state::sio_wrdyb_w));
 	m_z80sio->out_int_callback().set(FUNC(rmnimbus_state::sio_interrupt));
 
 	rs232_port_device &rs232a(RS232_PORT(config, "rs232a", keyboard, "rmnkbd"));
 	rs232a.rxd_handler().set(m_z80sio, FUNC(z80sio_device::rxa_w));
 
 	rs232_port_device &rs232b(RS232_PORT(config, "rs232b", default_rs232_devices, nullptr));
-	rs232b.rxd_handler().set(m_z80sio, FUNC(z80sio_device::rxb_w));
-	rs232b.dcd_handler().set(m_z80sio, FUNC(z80sio_device::dcdb_w));
+	rs232b.rxd_handler().set(FUNC(rmnimbus_state::rs232b_rxd_w));
+	rs232b.dcd_handler().set(FUNC(rmnimbus_state::rs232b_dcd_w));
 	rs232b.ri_handler().set(m_z80sio, FUNC(z80sio_device::syncb_w));
-	rs232b.cts_handler().set(m_z80sio, FUNC(z80sio_device::ctsb_w));
+	rs232b.cts_handler().set(FUNC(rmnimbus_state::rs232b_cts_w));
+
+	// Znet transceiver, connected to a relay hub with -znet socket.host:port
+	RMNIMBUS_ZNET(config, m_znet, 1'000'000);
+	m_znet->clock_callback().set(FUNC(rmnimbus_state::znet_clock_w));
+	m_znet->rxd_callback().set(FUNC(rmnimbus_state::znet_rxd_w));
+	m_znet->cts_callback().set(FUNC(rmnimbus_state::znet_cts_w));
+	m_znet->dcd_callback().set(FUNC(rmnimbus_state::znet_dcd_w));
+	m_znet->active_callback().set(FUNC(rmnimbus_state::znet_active_w));
 
 	EEPROM_93C06_16BIT(config, m_eeprom);
 
