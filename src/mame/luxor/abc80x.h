@@ -25,7 +25,7 @@
 #include "machine/z80ctc.h"
 #include "machine/z80daisy.h"
 #include "machine/z80sio.h"
-#include "sound/discrete.h"
+#include "sound/spkrdev.h"
 #include "video/mc6845.h"
 #include "video/saa5050.h"
 
@@ -62,7 +62,7 @@
 #define Z80CTC_TAG          "z80ctc"
 #define Z80SIO_TAG          "z80sio"
 #define Z80DART_TAG         "z80dart"
-#define DISCRETE_TAG        "discrete"
+#define SPEAKER_TAG         "speaker"
 #define CASSETTE_TAG        "cas"
 #define RS232_A_TAG         "pr"
 #define RS232_B_TAG         "v24"
@@ -86,7 +86,7 @@ public:
 		m_ctc(*this, Z80CTC_TAG),
 		m_dart(*this, Z80DART_TAG),
 		m_sio(*this, Z80SIO_TAG),
-		m_discrete(*this, DISCRETE_TAG),
+		m_speaker(*this, SPEAKER_TAG),
 		m_cassette(*this, CASSETTE_TAG),
 		m_cassette_timer(*this, TIMER_CASSETTE_TAG),
 		m_quickload(*this, "quickload"),
@@ -108,7 +108,7 @@ public:
 	required_device<z80ctc_device> m_ctc;
 	required_device<z80dart_device> m_dart;
 	required_device<z80sio_device> m_sio;
-	optional_device<discrete_sound_device> m_discrete;
+	optional_device<speaker_sound_device> m_speaker;
 	optional_device<cassette_image_device> m_cassette;
 	optional_device<timer_device> m_cassette_timer;
 	required_device<snapshot_image_device> m_quickload;
@@ -154,11 +154,15 @@ public:
 	int m_dfd_in = 0;
 	int m_tape_ctr;
 
+	// sound state
+	bool m_pling = false;                // speaker flip-flop
+
 	// video state
 	size_t m_char_ram_size = 0;
 	uint8_t m_hrs = 0;                    // HR picture start scanline
 	uint8_t m_fgctl = 0;                  // HR foreground control
 	void common(machine_config &config);
+	void abc800_sound(machine_config &config);
 	void abc800_m1(address_map &map) ATTR_COLD;
 	void abc800_mem(address_map &map) ATTR_COLD;
 	void abc800_io(address_map &map) ATTR_COLD;
@@ -279,7 +283,7 @@ public:
 		m_rtc(*this, E0516_TAG),
 		m_sto(*this, "sto"),
 		m_rad_prom(*this, "rad"),
-		m_hru2_prom(*this, "hru"),
+		m_hru2_prom(*this, "hru2"),
 		m_char_rom(*this, MC6845_TAG),
 		m_attr_ram(*this, "attr_ram", 0x800, ENDIANNESS_LITTLE)
 	{ }
@@ -302,8 +306,8 @@ public:
 	void read_pal_p4(offs_t offset, bool m1l, bool xml, offs_t &m, bool &romd, bool &ramd, bool &hre, bool &vr);
 	void hr_update(bitmap_rgb32 &bitmap, const rectangle &cliprect);
 
-	uint8_t videoram_read(offs_t offset) const { return m_ram->pointer()[(0x8000 + offset) & videoram_mask()]; }
-	void videoram_write(offs_t offset, uint8_t data) { m_ram->pointer()[(0x8000 + offset) & videoram_mask()] = data; }
+	uint8_t videoram_read(offs_t offset) const { return m_ram->pointer()[0x8000 + (offset & videoram_mask())]; }
+	void videoram_write(offs_t offset, uint8_t data) { m_ram->pointer()[0x8000 + (offset & videoram_mask())] = data; }
 	offs_t videoram_mask() const { return m_ram->size() - 0x8001; }
 
 	uint8_t read(offs_t offset);

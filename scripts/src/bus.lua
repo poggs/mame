@@ -2063,6 +2063,21 @@ end
 
 ---------------------------------------------------
 --
+--@src/devices/bus/compis/j5.h,BUSES["COMPIS_J5"] = true
+---------------------------------------------------
+
+if BUSES["COMPIS_J5"] then
+	files {
+		MAME_DIR .. "src/devices/bus/compis/esselte_key.cpp",
+		MAME_DIR .. "src/devices/bus/compis/esselte_key.h",
+		MAME_DIR .. "src/devices/bus/compis/j5.cpp",
+		MAME_DIR .. "src/devices/bus/compis/j5.h",
+	}
+end
+
+
+---------------------------------------------------
+--
 --@src/devices/bus/compucolor/floppy.h,BUSES["COMPUCOLOR"] = true
 ---------------------------------------------------
 if BUSES["COMPUCOLOR"] then
@@ -3290,6 +3305,8 @@ if BUSES["ISA"] then
 		MAME_DIR .. "src/devices/bus/isa/ibm_speech.h",
 		MAME_DIR .. "src/devices/bus/isa/ide.cpp",
 		MAME_DIR .. "src/devices/bus/isa/ide.h",
+		MAME_DIR .. "src/devices/bus/isa/kiselev_eth.cpp",
+		MAME_DIR .. "src/devices/bus/isa/kiselev_eth.h",
 		MAME_DIR .. "src/devices/bus/isa/lbaenhancer.cpp",
 		MAME_DIR .. "src/devices/bus/isa/lbaenhancer.h",
 		MAME_DIR .. "src/devices/bus/isa/lpt.cpp",
@@ -5336,21 +5353,6 @@ if BUSES["RC2014"] then
 		MAME_DIR .. "src/devices/bus/rc2014/z180cpu.h",
 		MAME_DIR .. "src/devices/bus/rc2014/z80cpu.cpp",
 		MAME_DIR .. "src/devices/bus/rc2014/z80cpu.h",
-	}
-end
-
-
----------------------------------------------------
---
---@src/devices/bus/roland/extport.h,BUSES["ROLAND_EXT"] = true
----------------------------------------------------
-
-if BUSES["ROLAND_EXT"] then
-	files {
-		MAME_DIR .. "src/devices/bus/roland/extport.cpp",
-		MAME_DIR .. "src/devices/bus/roland/extport.h",
-		MAME_DIR .. "src/devices/bus/roland/mouse.cpp",
-		MAME_DIR .. "src/devices/bus/roland/mouse.h",
 	}
 end
 
