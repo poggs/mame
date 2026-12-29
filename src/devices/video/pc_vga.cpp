@@ -24,6 +24,7 @@ Notes:
 
 References:
 - http://www.osdever.net/FreeVGA/vga/vga.htm
+- https://wiki.osdev.org/VGA_Hardware
 
 ROM declarations (move to pc_vga_oak):
 
@@ -386,8 +387,9 @@ u8 vga_device::input_status_1_r(offs_t offset)
 	u8 hsync, vsync;
 	vga.attribute.state = 0;
 
+	// TODO: calculate hsync properly
 	hsync = screen().hblank() & 1;
-	vsync = vga_vblank(); //screen().vblank() & 1;
+	vsync = vga_vsync(); //screen().vblank() & 1;
 
 	res |= (hsync | vsync) & 1; // DD - display disable register
 	res |= (vsync & 1) << 3; // VRetrace register
@@ -947,8 +949,7 @@ void vga_device::crtc_map(address_map &map)
 			return res;
 		}),
 		NAME([this](offs_t offset, u8 data) {
-			if (vga.crtc.sync_en != BIT(data, 7))
-				recompute_params();
+			const u8 old_sync = vga.crtc.sync_en;
 			vga.crtc.sync_en = BIT(data, 7);
 			vga.crtc.word_mode = BIT(data, 6);
 			vga.crtc.aw = BIT(data, 5);
@@ -956,6 +957,9 @@ void vga_device::crtc_map(address_map &map)
 			vga.crtc.sldiv = BIT(data, 2);
 			vga.crtc.map14 = BIT(data, 1);
 			vga.crtc.map13 = BIT(data, 0);
+			if (vga.crtc.sync_en != old_sync)
+				recompute_params();
+
 			LOGCRTC("CR17 Mode control %02x -> Sync Enable %d Word/Byte %d Address Wrap select %d\n"
 				, data
 				, vga.crtc.sync_en
@@ -1383,7 +1387,7 @@ void vga_device::vga_vh_ega(bitmap_rgb32 &bitmap,  const rectangle &cliprect)
 		{
 			uint32_t *const bitmapline = &bitmap.pix(line + yi);
 			// ibm_5150:batmanmv uses this on gameplay for both EGA and "VGA" modes
-			// NB: EGA mode in that game sets 663, should be 303 like the other mode
+			// NOTE: EGA mode in that game sets 663, should be 303 like the other mode
 			// causing no status bar to appear. This is a known btanb in how VGA
 			// handles EGA mode, cfr. https://www.os2museum.com/wp/fantasyland-on-vga/
 			if((line + yi) == (vga.crtc.line_compare & 0x3ff))
@@ -1672,7 +1676,7 @@ void vga_device::recompute_params_clock(int divisor, int xtal)
 		);
 	}
 
-	m_vblank_timer->adjust(vga.crtc.sync_en ? screen().time_until_pos(vga.crtc.vert_blank_start) : attotime::never, 0 );
+	m_vblank_timer->adjust(vga.crtc.sync_en ? screen().time_until_pos(vga.crtc.vert_retrace_start) : attotime::never, 0 );
 }
 
 // TODO: rename me
@@ -1684,15 +1688,15 @@ void vga_device::recompute_params()
 		recompute_params_clock(1, ((vga.miscellaneous_output & 0xc) ? XTAL(28'636'363) : XTAL(25'174'800)).value());
 }
 
-uint8_t vga_device::vga_vblank()
+uint8_t vga_device::vga_vsync()
 {
 	uint8_t res;
 	uint16_t vblank_start,vblank_end,vpos;
 
 	/* calculate vblank start / end positions */
 	res = 0;
-	vblank_start = vga.crtc.vert_blank_start;
-	vblank_end = vga.crtc.vert_blank_start + vga.crtc.vert_blank_end;
+	vblank_start = vga.crtc.vert_retrace_start;
+	vblank_end = vga.crtc.vert_retrace_start + vga.crtc.vert_retrace_end;
 	vpos = screen().vpos();
 
 	/* check if we are under vblank period */
@@ -1890,7 +1894,7 @@ TIMER_CALLBACK_MEMBER(vga_device::vblank_timer_cb)
 			m_vsync_cb(1);
 		}
 
-		m_vblank_timer->adjust( screen().time_until_pos(vga.crtc.vert_blank_start), 0 );
+		m_vblank_timer->adjust( screen().time_until_pos(vga.crtc.vert_retrace_start), 0 );
 	}
 	else
 	{
@@ -1911,7 +1915,7 @@ TIMER_CALLBACK_MEMBER(vga_device::vblank_timer_cb)
 		for (int i = 0; i < 16; i++)
 			vga.pens[i] = pen((vga.attribute.data[i] & attr_base_mask) | attr_color_select);
 
-		m_vblank_timer->adjust( screen().time_until_pos(vga.crtc.vert_blank_start + vga.crtc.vert_blank_end), 1 );
+		m_vblank_timer->adjust( screen().time_until_pos(vga.crtc.vert_retrace_start + vga.crtc.vert_retrace_end), 1 );
 	}
 }
 
@@ -1973,6 +1977,40 @@ void svga_device::device_start()
 	save_item(NAME(svga.rgb32_en));
 	save_item(NAME(svga.id));
 }
+
+// Helper for the non-chain 4 mode (usually sequencer $4 bit 3)
+// 0) vpool draws in non-chain 4 mode when using the specific drivers in Video Setup, these helpers.
+// 1) Scorched Earth (and sc2000 VESA drivers) puts that high so to just have linear access.
+u8 svga_device::unchained_mem_r(offs_t offset, u32 bank_offset)
+{
+	const uint32_t base_offset = bank_offset + (offset * 4);
+	uint8_t data = 0;
+
+	for(uint8_t i = 0; i < 4; i++)
+	{
+		if(vga.sequencer.map_mask & 1 << i)
+		{
+			data |= vga.memory[(base_offset + i) % vga.svga_intf.vram_size];
+		}
+	}
+
+	return data;
+}
+
+void svga_device::unchained_mem_w(offs_t offset, u32 bank_offset, u8 data)
+{
+	const uint32_t base_offset = bank_offset + (offset * 4);
+
+	for(int i = 0; i < 4; i++)
+	{
+		if (BIT(vga.sequencer.map_mask, i))
+		{
+			vga.memory[(base_offset + i) % vga.svga_intf.vram_size] =
+				BIT(vga.sequencer.data[4], 2) ? vga_latch_write(i, data) : data;
+		}
+	}
+}
+
 
 u16 svga_device::line_compare_mask()
 {

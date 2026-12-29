@@ -16,6 +16,7 @@ matrox_vga_device::matrox_vga_device(const machine_config &mconfig, const char *
 	// 3 bits of address space?
 	m_crtcext_space_config = address_space_config("crtcext_regs", ENDIANNESS_LITTLE, 8, 8, 0, address_map_constructor(FUNC(matrox_vga_device::crtcext_map), this));
 	// TODO: docs mentions using 0x22 / 0x24 / 0x26 for regular CRTC (coming from plain VGA?)
+	// TODO: Scorched Earth uses GC reg $9 for banking alias, undocumented or bad driver?
 
 	m_ramdac_indexed_space_config = address_space_config("ramdac_indexed_regs", ENDIANNESS_LITTLE, 8, 8, 0, address_map_constructor(FUNC(matrox_vga_device::ramdac_indexed_map), this));
 }
@@ -32,20 +33,21 @@ void matrox_vga_device::device_start()
 {
 	svga_device::device_start();
 
+	save_item(NAME(m_interleave_memory));
 	save_item(NAME(m_cursor_read_index));
 	save_item(NAME(m_cursor_write_index));
 	save_item(NAME(m_cursor_index_state));
 	save_item(NAME(m_cursor_ccr));
 	save_item(NAME(m_cursor_dcc));
-	save_pointer(NAME(m_cursor_color), 12);
-	save_pointer(NAME(m_cursor_ram), 0x400);
+	save_item(NAME(m_cursor_color));
+	save_item(NAME(m_cursor_ram));
 
 	save_item(NAME(m_msc));
 	save_item(NAME(m_truecolor_ctrl));
 	save_item(NAME(m_multiplex_ctrl));
 
 	save_item(NAME(m_pll_par));
-	save_pointer(NAME(m_pll_data), 12);
+	save_item(NAME(m_pll_data));
 }
 
 void matrox_vga_device::device_reset()
@@ -59,6 +61,8 @@ void matrox_vga_device::device_reset()
 
 	m_mgamode = false;
 	m_interlace_mode = false;
+	// m_interleave_memory N/A, comes from PCI host if really initialized at setup mode time
+	// and is supposed to be zero on legacy VGA mode
 
 	m_cursor_read_index = m_cursor_write_index = m_cursor_index_state = 0;
 	m_cursor_ccr = 0;
@@ -132,7 +136,7 @@ void matrox_vga_device::crtcext0_address_gen_w(offs_t offset, u8 data)
 {
 	m_interlace_mode = bool(BIT(data, 7));
 	vga.crtc.offset           = (vga.crtc.offset & 0xff)       | ((data & 0x30) << 4);
-	vga.crtc.start_addr_latch = (vga.crtc.start_addr_latch & 0xffff) | ((data & 0xf) << 16);
+	vga.crtc.start_addr_latch = (vga.crtc.start_addr_latch & 0xfff0ffff) | ((data & 0xf) << 16);
 	if (m_interlace_mode)
 		popmessage("MGA2064W: interlace mode enable");
 //  recompute_params();
@@ -632,7 +636,14 @@ void matrox_vga_device::palette_update()
 uint8_t matrox_vga_device::mem_r(offs_t offset)
 {
 	if (m_mgamode)
-		return svga_device::mem_linear_r(offset + (svga.bank_w * 0x10000));
+	{
+		const u8 bank = svga.bank_w;
+		if (BIT(vga.sequencer.data[4], 3))
+			return svga_device::mem_linear_r(offset + (bank * 0x10000));
+
+		// Virtual Pool/SDD banked wants it this way
+		return svga_device::unchained_mem_r(offset, bank * 0x40000);
+	}
 	return svga_device::mem_r(offset);
 }
 
@@ -640,7 +651,11 @@ void matrox_vga_device::mem_w(offs_t offset, uint8_t data)
 {
 	if (m_mgamode)
 	{
-		svga_device::mem_linear_w(offset + (svga.bank_w * 0x10000), data);
+		const u8 bank = svga.bank_w;
+		if (BIT(vga.sequencer.data[4], 3))
+			svga_device::mem_linear_w(offset + (bank * 0x10000), data);
+		else
+			svga_device::unchained_mem_w(offset, bank * 0x40000, data);
 		return;
 	}
 	svga_device::mem_w(offset, data);
@@ -655,7 +670,8 @@ void matrox_vga_device::recompute_params()
 	{
 		case 0: xtal = XTAL(25'174'800).value(); break;
 		case 1: xtal = XTAL(28'636'363).value(); break;
-		// TODO: stub, derives from RAMDAC PLLs (MGA2064W has usual rates of 220 MHz)
+		// TODO: stub, derives from RAMDAC PLLs
+		// MGA2064W can go up to 220 MHz from a base of 14'318'181
 		case 2:
 		default:
 			xtal = XTAL(50'000'000).value();
@@ -668,9 +684,9 @@ void matrox_vga_device::recompute_params()
 uint16_t matrox_vga_device::offset()
 {
 	// SuperVGA modes expects a fixed offset multiplier of x16
-	// TODO: is multiplex ratio taken into account here?
+	// win98se 800x600 expects x8 out of having interleave memory off
 	if (m_mgamode)
-		return (vga.crtc.offset << 4);
+		return vga.crtc.offset << (3 + m_interleave_memory);
 
 	return svga_device::offset();
 }
@@ -678,7 +694,7 @@ uint16_t matrox_vga_device::offset()
 uint32_t matrox_vga_device::latch_start_addr()
 {
 	if (m_mgamode)
-		return (vga.crtc.start_addr_latch << 3);
+		return vga.crtc.start_addr_latch << (2 + m_interleave_memory);
 
 	return vga.crtc.start_addr_latch;
 }
